@@ -27,6 +27,10 @@ function severityFor(audit) {
 }
 function makeIssues(lhr) {
   const audits = lhr.audits || {};
+  const auditCategory = {};
+  for (const category of CATEGORIES) {
+    for (const ref of lhr.categories?.[category]?.auditRefs || []) auditCategory[ref.id] = category;
+  }
   const selected = Object.values(audits).filter(a => a && a.score !== null && a.score < 0.9 && a.details?.type !== 'opportunity' ? true : a && a.score !== null && a.score < 0.9);
   return selected
     .filter(a => !['manual', 'notApplicable', 'informative'].includes(a.scoreDisplayMode))
@@ -35,7 +39,7 @@ function makeIssues(lhr) {
     .map(a => {
       const refs = (a.details?.items || []).slice(0, 2).map(x => x.node?.snippet || x.url || x.source || '').filter(Boolean);
       return {
-        category: a.id === 'is-on-https' || a.id.includes('best-practices') ? 'best-practices' : (a.group || '').toLowerCase().includes('seo') || a.id.includes('meta-description') || a.id.includes('document-title') || a.id.includes('canonical') ? 'seo' : (a.group || '').toLowerCase().includes('accessibility') || a.id.startsWith('aria-') || a.id.includes('image-alt') || a.id.includes('color-contrast') ? 'accessibility' : 'performance',
+        category: auditCategory[a.id] || (a.id.includes('meta-description') || a.id.includes('document-title') || a.id.includes('canonical') ? 'seo' : a.id.startsWith('aria-') || a.id.includes('image-alt') || a.id.includes('color-contrast') ? 'accessibility' : 'performance'),
         severity: severityFor(a),
         title: a.title || a.id,
         detail: (a.description || 'This audit did not pass its recommended threshold.').replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1'),
@@ -52,7 +56,7 @@ async function addGeminiRecommendations(url, issues) {
   if (!process.env.GEMINI_API_KEY || !issues.length) return null;
   const prompt = 'You are a senior web quality consultant. Based on these verified Lighthouse findings, write 3 concise, specific, prioritized recommendations for the website ' + url + '. Do not invent findings. Return only a JSON array of strings. Findings: ' + JSON.stringify(issues.slice(0,8).map(i=>({title:i.title,detail:i.detail,fix:i.fix})));
   try {
-    const response = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=' + encodeURIComponent(process.env.GEMINI_API_KEY), {
+    const response = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=' + encodeURIComponent(process.env.GEMINI_API_KEY), {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({contents:[{parts:[{text:prompt}]}],generationConfig:{temperature:0.3,responseMimeType:'application/json'}}),
       signal: AbortSignal.timeout(12000)
