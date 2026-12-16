@@ -1,0 +1,109 @@
+const CATEGORIES = ['performance', 'seo', 'accessibility', 'best-practices'];
+
+function isPublicHttpUrl(value) {
+  let parsed;
+  try { parsed = new URL(value); } catch { return false; }
+  if (!['http:', 'https:'].includes(parsed.protocol)) return false;
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return false;
+  if (host === '::1' || host === '::' || host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80:')) return false;
+  const parts = host.split('.').map(Number);
+  if (parts.length === 4 && parts.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) {
+    const [a,b] = parts;
+    if (a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || a >= 224) return false;
+  }
+  return true;
+}
+function scoreFor(category, audits) {
+  const values = Object.values(audits).filter(a => a && a.score !== null && typeof a.score === 'number' && a.scoreDisplayMode !== 'notApplicable');
+  if (!values.length) return 0;
+  const total = values.reduce((sum, a) => sum + a.score, 0) / values.length;
+  return Math.round(total * 100);
+}
+function severityFor(audit) {
+  if (audit.score === 0 && audit.scoreDisplayMode !== 'informative') return 'critical';
+  if (audit.score !== null && audit.score < 0.9) return 'warning';
+  return 'info';
+}
+function makeIssues(lhr) {
+  const audits = lhr.audits || {};
+  const selected = Object.values(audits).filter(a => a && a.score !== null && a.score < 0.9 && a.details?.type !== 'opportunity' ? true : a && a.score !== null && a.score < 0.9);
+  return selected
+    .filter(a => !['manual', 'notApplicable', 'informative'].includes(a.scoreDisplayMode))
+    .sort((a,b) => (a.score ?? 1) - (b.score ?? 1))
+    .slice(0, 12)
+    .map(a => {
+      const refs = (a.details?.items || []).slice(0, 2).map(x => x.node?.snippet || x.url || x.source || '').filter(Boolean);
+      return {
+        category: a.id === 'is-on-https' || a.id.includes('best-practices') ? 'best-practices' : (a.group || '').toLowerCase().includes('seo') || a.id.includes('meta-description') || a.id.includes('document-title') || a.id.includes('canonical') ? 'seo' : (a.group || '').toLowerCase().includes('accessibility') || a.id.startsWith('aria-') || a.id.includes('image-alt') || a.id.includes('color-contrast') ? 'accessibility' : 'performance',
+        severity: severityFor(a),
+        title: a.title || a.id,
+        detail: (a.description || 'This audit did not pass its recommended threshold.').replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1'),
+        fix: a.displayValue ? 'Observed: ' + a.displayValue + '. Review this audit and apply the recommended change.' : 'Review the affected elements and apply the Lighthouse recommendation.',
+        evidence: refs,
+      };
+    });
+}
+function heuristicIssues(lhr) {
+  const audits = lhr.audits || {};
+  return makeIssues(lhr).map(i => ({...i, category: CATEGORIES.includes(i.category) ? i.category : 'performance'}));
+}
+async function addGeminiRecommendations(url, issues) {
+  if (!process.env.GEMINI_API_KEY || !issues.length) return null;
+  const prompt = 'You are a senior web quality consultant. Based on these verified Lighthouse findings, write 3 concise, specific, prioritized recommendations for the website ' + url + '. Do not invent findings. Return only a JSON array of strings. Findings: ' + JSON.stringify(issues.slice(0,8).map(i=>({title:i.title,detail:i.detail,fix:i.fix})));
+  try {
+    const response = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=' + encodeURIComponent(process.env.GEMINI_API_KEY), {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({contents:[{parts:[{text:prompt}]}],generationConfig:{temperature:0.3,responseMimeType:'application/json'}}),
+      signal: AbortSignal.timeout(12000)
+    });
+    if (!response.ok) return null;
+    const data = await response.json();
+    const raw = data.candidates?.[0]?.content?.parts?.[0]?.text;
+    const parsed = JSON.parse(raw || '[]');
+    return Array.isArray(parsed) ? parsed.filter(x=>typeof x==='string').slice(0,5) : null;
+  } catch { return null; }
+}
+export default async function handler(req, res) {
+  res.setHeader('Cache-Control', 'no-store');
+  if (req.method !== 'POST') { res.setHeader('Allow', 'POST'); return res.status(405).json({error:'Method not allowed.'}); }
+  const value = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+  if (!isPublicHttpUrl(value)) return res.status(400).json({error:'Enter a valid public website URL beginning with https:// or http://.'});
+  try {
+    const endpoint = new URL('https://www.googleapis.com/pagespeedonline/v5/runPagespeed');
+    endpoint.searchParams.set('url', value);
+    endpoint.searchParams.set('strategy', 'mobile');
+    for (const category of CATEGORIES) endpoint.searchParams.append('category', category);
+    if (process.env.PAGESPEED_API_KEY) endpoint.searchParams.set('key', process.env.PAGESPEED_API_KEY);
+    const response = await fetch(endpoint, {signal:AbortSignal.timeout(55000)});
+    const payload = await response.json();
+    if (!response.ok) {
+      const message = payload.error?.message || 'Google PageSpeed Insights could not analyse this URL.';
+      return res.status(response.status === 429 ? 429 : 502).json({error:message});
+    }
+    const lhr = payload.lighthouseResult;
+    if (!lhr) return res.status(502).json({error:'The audit service returned no Lighthouse report.'});
+    const categories = lhr.categories || {};
+    const scores = {
+      performance: Math.round((categories.performance?.score ?? 0) * 100),
+      seo: Math.round((categories.seo?.score ?? 0) * 100),
+      accessibility: Math.round((categories.accessibility?.score ?? 0) * 100),
+      'best-practices': Math.round((categories['best-practices']?.score ?? 0) * 100),
+    };
+    const issues = heuristicIssues(lhr);
+    const ai = await addGeminiRecommendations(value, issues);
+    const metrics = ['first-contentful-paint','largest-contentful-paint','total-blocking-time','cumulative-layout-shift','speed-index'].map(id => {
+      const a = lhr.audits?.[id];
+      return a ? {label:a.title,value:a.displayValue || '—',status:a.score >= .9 ? 'good' : a.score >= .5 ? 'mid' : 'poor'} : null;
+    }).filter(Boolean);
+    const recommendations = ai || issues.slice(0,5).map(i=>i.fix);
+    return res.status(200).json({
+      url:value, title:lhr.requestedUrl || value, scores, issues, metrics, recommendations,
+      source:'pagespeed-insights', strategy:'mobile', fetchedAt:new Date().toISOString(),
+      aiEnhanced:Boolean(ai), lighthouseVersion:lhr.lighthouseVersion
+    });
+  } catch (error) {
+    const message = error.name === 'TimeoutError' ? 'The audit timed out. Try again in a moment.' : 'Unable to reach the audit service. Please check the URL and try again.';
+    return res.status(504).json({error:message});
+  }
+}
