@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Activity, ArrowDownRight, ArrowRight, ArrowUpRight, BadgeCheck, BarChart3, Check, CheckCircle2, ChevronDown, CircleHelp, Clock3, Code2, Download, ExternalLink, Gauge, Globe2, LayoutDashboard, Lightbulb, LoaderCircle, LockKeyhole, Menu, Search, ShieldCheck, Sparkles, Target, WandSparkles, X, Zap } from 'lucide-react';
 
 const categories = [
