@@ -5,8 +5,15 @@ An AI-assisted website audit dashboard for performance, SEO, accessibility, and 
 ## Stack
 - React + Vite
 - Vercel serverless API
-- Google PageSpeed Insights API
+- Google PageSpeed Insights API (mobile and desktop strategies)
 - Optional Gemini API for AI-generated recommendations
+
+## Features
+- Mobile and desktop Lighthouse audits
+- Performance, SEO, accessibility, and best-practice scores
+- Core Web Vitals and prioritized findings
+- Optional Gemini-generated recommendations grounded in audit findings
+- Downloadable text reports
 
 ## Development
 
