@@ -72,11 +72,12 @@ export default async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store');
   if (req.method !== 'POST') { res.setHeader('Allow', 'POST'); return res.status(405).json({error:'Method not allowed.'}); }
   const value = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+  const strategy = req.body?.strategy === 'desktop' ? 'desktop' : 'mobile';
   if (!isPublicHttpUrl(value)) return res.status(400).json({error:'Enter a valid public website URL beginning with https:// or http://.'});
   try {
     const endpoint = new URL('https://www.googleapis.com/pagespeedonline/v5/runPagespeed');
     endpoint.searchParams.set('url', value);
-    endpoint.searchParams.set('strategy', 'mobile');
+    endpoint.searchParams.set('strategy', strategy);
     for (const category of CATEGORIES) endpoint.searchParams.append('category', category);
     if (process.env.PAGESPEED_API_KEY) endpoint.searchParams.set('key', process.env.PAGESPEED_API_KEY);
     const response = await fetch(endpoint, {signal:AbortSignal.timeout(55000)});
@@ -103,7 +104,7 @@ export default async function handler(req, res) {
     const recommendations = ai || issues.slice(0,5).map(i=>i.fix);
     return res.status(200).json({
       url:value, title:lhr.requestedUrl || value, scores, issues, metrics, recommendations,
-      source:'pagespeed-insights', strategy:'mobile', fetchedAt:new Date().toISOString(),
+      source:'pagespeed-insights', strategy, fetchedAt:new Date().toISOString(),
       aiEnhanced:Boolean(ai), lighthouseVersion:lhr.lighthouseVersion
     });
   } catch (error) {
