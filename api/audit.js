@@ -1,4 +1,34 @@
 const CATEGORIES = ['performance', 'seo', 'accessibility', 'best-practices'];
+// Best-effort cache for warm serverless instances. A persistent shared cache can be
+// added later with Vercel KV/Redis; this already prevents repeat calls per instance.
+const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const CACHE_MAX_ENTRIES = 100;
+const auditCache = globalThis.__sitesenseAuditCache || (globalThis.__sitesenseAuditCache = new Map());
+const inFlight = globalThis.__sitesenseAuditInFlight || (globalThis.__sitesenseAuditInFlight = new Map());
+
+function normalizedCacheKey(url, strategy) {
+  const parsed = new URL(url);
+  parsed.hash = '';
+  parsed.hostname = parsed.hostname.toLowerCase();
+  if ((parsed.protocol === 'https:' && parsed.port === '443') || (parsed.protocol === 'http:' && parsed.port === '80')) parsed.port = '';
+  return strategy + ':' + parsed.toString().replace(/\\/$/, '');
+}
+function readCache(key) {
+  const entry = auditCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.createdAt > CACHE_TTL_MS) {
+    auditCache.delete(key);
+    return null;
+  }
+  return entry.data;
+}
+function writeCache(key, data) {
+  auditCache.set(key, { createdAt: Date.now(), data });
+  if (auditCache.size > CACHE_MAX_ENTRIES) {
+    const oldestKey = auditCache.keys().next().value;
+    if (oldestKey) auditCache.delete(oldestKey);
+  }
+}
 
 function isPublicHttpUrl(value) {
   let parsed;
@@ -83,11 +113,20 @@ export default async function handler(req, res) {
     const response = await fetch(endpoint, {signal:AbortSignal.timeout(55000)});
     const payload = await response.json();
     if (!response.ok) {
-      const message = payload.error?.message || 'Google PageSpeed Insights could not analyse this URL.';
-      return res.status(response.status === 429 ? 429 : 502).json({error:message});
+      const googleMessage = payload.error?.message || '';
+      const quotaExceeded = response.status === 429 || /quota|daily limit|rate limit/i.test(googleMessage);
+      const error = new Error(quotaExceeded
+        ? 'Google PageSpeed daily quota has been reached. SiteSense is protecting your quota; try again after the quota resets, or increase the PageSpeed API quota in Google Cloud.'
+        : (googleMessage || 'Google PageSpeed Insights could not analyse this URL.'));
+      error.status = quotaExceeded ? 429 : 502;
+      error.publicMessage = error.message;
+      throw error;
     }
     const lhr = payload.lighthouseResult;
-    if (!lhr) return res.status(502).json({error:'The audit service returned no Lighthouse report.'});
+    if (!lhr) {
+      const error = new Error('The audit service returned no Lighthouse report.');
+      error.status = 502; error.publicMessage = error.message; throw error;
+    }
     const categories = lhr.categories || {};
     const scores = {
       performance: Math.round((categories.performance?.score ?? 0) * 100),
@@ -102,13 +141,30 @@ export default async function handler(req, res) {
       return a ? {label:a.title,value:a.displayValue || '—',status:a.score >= .9 ? 'good' : a.score >= .5 ? 'mid' : 'poor'} : null;
     }).filter(Boolean);
     const recommendations = ai || issues.slice(0,5).map(i=>i.fix);
-    return res.status(200).json({
+    const report = {
       url:value, title:lhr.requestedUrl || value, scores, issues, metrics, recommendations,
       source:'pagespeed-insights', strategy, fetchedAt:new Date().toISOString(),
-      aiEnhanced:Boolean(ai), lighthouseVersion:lhr.lighthouseVersion
-    });
+      aiEnhanced:Boolean(ai), lighthouseVersion:lhr.lighthouseVersion,
+      _cachedAt: Date.now()
+    };
+    writeCache(cacheKey, report);
+    return report;
   } catch (error) {
-    const message = error.name === 'TimeoutError' ? 'The audit timed out. Try again in a moment.' : 'Unable to reach the audit service. Please check the URL and try again.';
-    return res.status(504).json({error:message});
+    if (error.status) throw error;
+    const timeout = error.name === 'TimeoutError';
+    const wrapped = new Error(timeout ? 'The audit timed out. Try again in a moment.' : 'Unable to reach the audit service. Please check the URL and try again.');
+    wrapped.status = timeout ? 504 : 502;
+    wrapped.publicMessage = wrapped.message;
+    throw wrapped;
+  }
+  })();
+  inFlight.set(cacheKey, auditPromise);
+  try {
+    const report = await auditPromise;
+    return res.status(200).json({ ...report, cache: { hit: false } });
+  } catch (error) {
+    return res.status(error.status || 502).json({ error: error.publicMessage || 'The audit could not be completed.' });
+  } finally {
+    inFlight.delete(cacheKey);
   }
 }
