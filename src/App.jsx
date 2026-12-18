@@ -39,6 +39,12 @@ function App() {
   const [error, setError] = useState('');
   const [mobileMenu, setMobileMenu] = useState(false);
   const [showSample, setShowSample] = useState(false);
+  const [history, setHistory] = useState(() => {
+    try { return JSON.parse(localStorage.getItem('sitesense-audit-history') || '[]'); }
+    catch { return []; }
+  });
+  const [showHistory, setShowHistory] = useState(false);
+  const [comparison, setComparison] = useState(null);
   const overall = useMemo(() => result ? Math.round(Object.values(result.scores).reduce((a,b)=>a+b,0) / 4) : 0, [result]);
   const issues = result?.issues || [];
   const visibleIssues = active === 'overview' ? issues : issues.filter(i => i.category === active);
@@ -51,11 +57,27 @@ function App() {
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'The audit could not be completed.');
       setResult(data);
+      const previous = history.find(item => item.url === data.url && item.strategy === strategy);
+      setComparison(previous || null);
+      const saved = { ...data, savedAt: new Date().toISOString() };
+      setHistory(current => {
+        const next = [saved, ...current.filter(item => !(item.url === data.url && item.strategy === strategy))].slice(0, 8);
+        try { localStorage.setItem('sitesense-audit-history', JSON.stringify(next)); } catch {}
+        return next;
+      });
     } catch (err) {
       setError(err.message || 'Something went wrong. Please try again.');
     } finally { setLoading(false); }
   }
-  function loadSample() { setUrl('https://example.com'); setResult(demo); setActive('overview'); setError(''); setShowSample(false); }
+  function loadSample() { setUrl('https://example.com'); setResult(demo); setComparison(null); setActive('overview'); setError(''); setShowSample(false); }
+  function openHistoryItem(item) {
+    setResult(item); setUrl(item.url); setStrategy(item.strategy || 'mobile');
+    setComparison(null); setActive('overview'); setError(''); setShowHistory(false);
+  }
+  function clearHistory() {
+    setHistory([]);
+    try { localStorage.removeItem('sitesense-audit-history'); } catch {}
+  }
   function downloadReport() {
     if (!result) return;
     const lines = [
@@ -84,14 +106,16 @@ function App() {
           <div className="audit-copy"><div className="panel-icon"><WandSparkles size={20}/></div><div><h2>Start with a URL</h2><p>Get a clear picture of your website's health in a few moments.</p></div><div className="strategy-picker" role="group" aria-label="Audit device"><button type="button" className={strategy==='mobile'?'active':''} onClick={()=>setStrategy('mobile')}>Mobile</button><button type="button" className={strategy==='desktop'?'active':''} onClick={()=>setStrategy('desktop')}>Desktop</button></div></div>
           <form className="url-form" onSubmit={runAudit}><div className="url-input-wrap"><Globe2 size={18}/><input type="url" value={url} onChange={e=>setUrl(e.target.value)} placeholder="https://yourwebsite.com" aria-label="Website URL"/></div><button className="primary-button" disabled={loading}>{loading?<><LoaderCircle className="spin" size={17}/> Analysing</>:<>Analyse website <ArrowRight size={17}/></>}</button></form>
           {error && <div className="error-message"><X size={15}/>{error}</div>}
-          <div className="audit-foot"><span><LockKeyhole size={13}/> Public pages only. No account access required.</span><button onClick={loadSample}>Try a sample report <ArrowUpRight size={13}/></button></div>
+          <div className="audit-foot"><span><LockKeyhole size={13}/> Public pages only. No account access required.</span><div className="audit-foot-actions"><button onClick={() => setShowHistory(value => !value)}>Recent audits ({history.length}) <Clock3 size={13}/></button><button onClick={loadSample}>Try a sample report <ArrowUpRight size={13}/></button></div></div>
         </section>
+        {showHistory && <section className="history-panel"><div className="history-heading"><div><strong>Recent audits</strong><span>Saved in this browser only · up to 8 reports</span></div>{history.length > 0 && <button onClick={clearHistory}>Clear history</button>}</div>{history.length ? <div className="history-list">{history.map((item,index) => <button className="history-item" key={item.url + item.strategy + index} onClick={() => openHistoryItem(item)}><span className="history-item-main"><strong>{item.title || item.url}</strong><small>{item.url} · {(item.strategy || 'mobile').toUpperCase()} · {item.savedAt ? new Date(item.savedAt).toLocaleString() : 'Saved report'}</small></span><span className="history-score">{Math.round(Object.values(item.scores || {}).reduce((sum,value) => sum + value, 0) / 4)}<small>/100</small></span><ArrowUpRight size={15}/></button>)}</div> : <p className="history-empty">Your completed audits will appear here.</p>}</section>}
         {loading && <section className="loading-panel"><div className="loader-orbit"><LoaderCircle className="spin" size={28}/></div><h3>Reading your website signals</h3><p>Checking performance, search readiness, accessibility and best practices.</p><div className="loading-track"><span/></div></section>}
         {!result && !loading && <section className="empty-state"><div className="empty-illustration"><div className="orbit orbit-one"/><div className="orbit orbit-two"/><div className="empty-core"><Activity size={31}/></div><span className="float-chip chip-a"><Gauge size={15}/></span><span className="float-chip chip-b"><Search size={15}/></span><span className="float-chip chip-c"><ShieldCheck size={15}/></span></div><h2>Your next website breakthrough starts here.</h2><p>Run your first audit to see a practical breakdown of your site's technical health.</p><div className="empty-points"><span><CheckCircle2 size={15}/> Four audit categories</span><span><CheckCircle2 size={15}/> Prioritised findings</span><span><CheckCircle2 size={15}/> Actionable next steps</span></div></section>}
         {result && <div className="results">
           <div className="results-top"><div><div className="result-label"><span className="live-dot"/> AUDIT COMPLETE <span className="dot-sep">·</span> {(result.strategy || 'mobile').toUpperCase()} <span className="dot-sep">·</span> {result.source==='sample'?'SAMPLE DATA':'PAGESPEED INSIGHTS'}</div><h2>{result.title || 'Website overview'}</h2><a href={result.url} target="_blank" rel="noreferrer">{result.url} <ExternalLink size={13}/></a></div><button className="secondary-button" onClick={downloadReport}><Download size={16}/> Export report</button></div>
           <div className="overview-grid"><section className="overall-card"><div className="card-overline">OVERALL HEALTH <span className="info-dot">i</span></div><div className="overall-main"><ScoreRing score={overall} size={128}/><div><strong className="health-title">{overall>=90?'Looking healthy':overall>=70?'Good foundation':overall>=50?'Room to improve':'Needs attention'}</strong><p>Average score across four audit categories.</p><span className="trend"><ArrowUpRight size={14}/> Your improvement roadmap</span></div></div><div className="overall-bottom"><span>Audit target</span><strong>{result.url.replace(/^https?:\/\//,'').replace(/\/$/,'')}</strong></div></section>
             <section className="category-card"><div className="card-overline">CATEGORY SCORES <span className="muted-small">Out of 100</span></div><div className="category-list">{categories.map(c=><button key={c.key} className="category-row" onClick={()=>setActive(c.key)}><span className={'category-icon '+c.color}><c.icon size={17}/></span><span className="category-name">{c.label}</span><span className="mini-track"><i style={{width:result.scores[c.key]+'%'}}/></span><strong>{result.scores[c.key]}</strong><ArrowUpRight size={14} className="row-arrow"/></button>)}</div></section></div>
+          {comparison && <section className="comparison-panel"><div className="comparison-heading"><div><strong>Progress since your previous audit</strong><span>Compared with {new Date(comparison.fetchedAt || comparison.savedAt || Date.now()).toLocaleDateString()} · same device strategy</span></div><button onClick={() => setComparison(null)} aria-label="Dismiss comparison"><X size={16}/></button></div><div className="comparison-grid">{categories.map(category => { const delta = (result.scores[category.key] || 0) - (comparison.scores?.[category.key] || 0); return <div className="comparison-stat" key={category.key}><span>{category.label}</span><strong className={delta > 0 ? 'improved' : delta < 0 ? 'declined' : ''}>{delta > 0 ? '+' : ''}{delta}</strong><small>points</small></div>; })}</div></section>}
           {result.metrics?.length>0 && <section className="metrics-panel"><div className="card-overline">CORE WEB VITALS & PERFORMANCE <span className="muted-small">{(result.strategy || 'mobile').toUpperCase()} audit</span></div><div className="metrics-grid">{result.metrics.map((m,i)=><div className="metric-tile" key={i}><span>{m.label}</span><strong>{m.value}</strong><em className={m.status}>{m.status==='good'?'Good':m.status==='mid'?'Needs work':'Poor'}</em></div>)}</div></section>}
           {result.recommendations?.length>0 && <section className="recommendations-panel"><div className="recommendation-heading"><span className="recommendation-spark"><Sparkles size={16}/></span><div><strong>Improvement roadmap</strong><span>{result.aiEnhanced?'AI-prioritised recommendations':'Suggested next steps'}</span></div></div><ol>{result.recommendations.map((item,i)=><li key={i}><span>{i+1}</span>{item}</li>)}</ol></section>}
           <div className="section-heading"><div><h3>{active==='overview'?'Key findings':categories.find(c=>c.key===active)?.label+' findings'}</h3><p>{visibleIssues.length} items to review, sorted by priority.</p></div><button className="filter-button" onClick={()=>setActive(active==='overview'?'performance':'overview')}>{active==='overview'?'Performance only':'Show all findings'} <ChevronDown size={15}/></button></div>
