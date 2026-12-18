@@ -25,37 +25,6 @@ function setCached(key, data) {
   auditCache.set(key, { createdAt: Date.now(), data });
   if (auditCache.size > CACHE_MAX_ENTRIES) auditCache.delete(auditCache.keys().next().value);
 }
-// Best-effort cache for warm serverless instances. A persistent shared cache can be
-// added later with Vercel KV/Redis; this already prevents repeat calls per instance.
-const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
-const CACHE_MAX_ENTRIES = 100;
-const auditCache = globalThis.__sitesenseAuditCache || (globalThis.__sitesenseAuditCache = new Map());
-const inFlight = globalThis.__sitesenseAuditInFlight || (globalThis.__sitesenseAuditInFlight = new Map());
-
-function normalizedCacheKey(url, strategy) {
-  const parsed = new URL(url);
-  parsed.hash = '';
-  parsed.hostname = parsed.hostname.toLowerCase();
-  if ((parsed.protocol === 'https:' && parsed.port === '443') || (parsed.protocol === 'http:' && parsed.port === '80')) parsed.port = '';
-  return strategy + ':' + parsed.toString().replace(/\\/$/, '');
-}
-function readCache(key) {
-  const entry = auditCache.get(key);
-  if (!entry) return null;
-  if (Date.now() - entry.createdAt > CACHE_TTL_MS) {
-    auditCache.delete(key);
-    return null;
-  }
-  return entry.data;
-}
-function writeCache(key, data) {
-  auditCache.set(key, { createdAt: Date.now(), data });
-  if (auditCache.size > CACHE_MAX_ENTRIES) {
-    const oldestKey = auditCache.keys().next().value;
-    if (oldestKey) auditCache.delete(oldestKey);
-  }
-}
-
 function isPublicHttpUrl(value) {
   let parsed;
   try { parsed = new URL(value); } catch { return false; }
