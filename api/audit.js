@@ -1,4 +1,30 @@
 const CATEGORIES = ['performance', 'seo', 'accessibility', 'best-practices'];
+// Warm-instance cache: avoids repeat PageSpeed calls for the same URL/device.
+const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const CACHE_MAX_ENTRIES = 100;
+const auditCache = globalThis.__sitesenseAuditCache || (globalThis.__sitesenseAuditCache = new Map());
+const inFlight = globalThis.__sitesenseAuditInFlight || (globalThis.__sitesenseAuditInFlight = new Map());
+
+function cacheKeyFor(url, strategy) {
+  const parsed = new URL(url);
+  parsed.hash = '';
+  parsed.hostname = parsed.hostname.toLowerCase();
+  if ((parsed.protocol === 'https:' && parsed.port === '443') || (parsed.protocol === 'http:' && parsed.port === '80')) parsed.port = '';
+  return strategy + ':' + parsed.toString().replace(/\/$/, '');
+}
+function getCached(key) {
+  const entry = auditCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.createdAt >= CACHE_TTL_MS) {
+    auditCache.delete(key);
+    return null;
+  }
+  return entry;
+}
+function setCached(key, data) {
+  auditCache.set(key, { createdAt: Date.now(), data });
+  if (auditCache.size > CACHE_MAX_ENTRIES) auditCache.delete(auditCache.keys().next().value);
+}
 // Best-effort cache for warm serverless instances. A persistent shared cache can be
 // added later with Vercel KV/Redis; this already prevents repeat calls per instance.
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -100,71 +126,122 @@ async function addGeminiRecommendations(url, issues) {
 }
 export default async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store');
-  if (req.method !== 'POST') { res.setHeader('Allow', 'POST'); return res.status(405).json({error:'Method not allowed.'}); }
+  if (req.method !== 'POST') {
+    res.setHeader('Allow', 'POST');
+    return res.status(405).json({ error: 'Method not allowed.' });
+  }
+
   const value = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
   const strategy = req.body?.strategy === 'desktop' ? 'desktop' : 'mobile';
-  if (!isPublicHttpUrl(value)) return res.status(400).json({error:'Enter a valid public website URL beginning with https:// or http://.'});
-  try {
-    const endpoint = new URL('https://www.googleapis.com/pagespeedonline/v5/runPagespeed');
-    endpoint.searchParams.set('url', value);
-    endpoint.searchParams.set('strategy', strategy);
-    for (const category of CATEGORIES) endpoint.searchParams.append('category', category);
-    if (process.env.PAGESPEED_API_KEY) endpoint.searchParams.set('key', process.env.PAGESPEED_API_KEY);
-    const response = await fetch(endpoint, {signal:AbortSignal.timeout(55000)});
-    const payload = await response.json();
-    if (!response.ok) {
-      const googleMessage = payload.error?.message || '';
-      const quotaExceeded = response.status === 429 || /quota|daily limit|rate limit/i.test(googleMessage);
-      const error = new Error(quotaExceeded
-        ? 'Google PageSpeed daily quota has been reached. SiteSense is protecting your quota; try again after the quota resets, or increase the PageSpeed API quota in Google Cloud.'
-        : (googleMessage || 'Google PageSpeed Insights could not analyse this URL.'));
-      error.status = quotaExceeded ? 429 : 502;
-      error.publicMessage = error.message;
-      throw error;
-    }
-    const lhr = payload.lighthouseResult;
-    if (!lhr) {
-      const error = new Error('The audit service returned no Lighthouse report.');
-      error.status = 502; error.publicMessage = error.message; throw error;
-    }
-    const categories = lhr.categories || {};
-    const scores = {
-      performance: Math.round((categories.performance?.score ?? 0) * 100),
-      seo: Math.round((categories.seo?.score ?? 0) * 100),
-      accessibility: Math.round((categories.accessibility?.score ?? 0) * 100),
-      'best-practices': Math.round((categories['best-practices']?.score ?? 0) * 100),
-    };
-    const issues = heuristicIssues(lhr);
-    const ai = await addGeminiRecommendations(value, issues);
-    const metrics = ['first-contentful-paint','largest-contentful-paint','total-blocking-time','cumulative-layout-shift','speed-index'].map(id => {
-      const a = lhr.audits?.[id];
-      return a ? {label:a.title,value:a.displayValue || '—',status:a.score >= .9 ? 'good' : a.score >= .5 ? 'mid' : 'poor'} : null;
-    }).filter(Boolean);
-    const recommendations = ai || issues.slice(0,5).map(i=>i.fix);
-    const report = {
-      url:value, title:lhr.requestedUrl || value, scores, issues, metrics, recommendations,
-      source:'pagespeed-insights', strategy, fetchedAt:new Date().toISOString(),
-      aiEnhanced:Boolean(ai), lighthouseVersion:lhr.lighthouseVersion,
-      _cachedAt: Date.now()
-    };
-    writeCache(cacheKey, report);
-    return report;
-  } catch (error) {
-    if (error.status) throw error;
-    const timeout = error.name === 'TimeoutError';
-    const wrapped = new Error(timeout ? 'The audit timed out. Try again in a moment.' : 'Unable to reach the audit service. Please check the URL and try again.');
-    wrapped.status = timeout ? 504 : 502;
-    wrapped.publicMessage = wrapped.message;
-    throw wrapped;
+  if (!isPublicHttpUrl(value)) {
+    return res.status(400).json({ error: 'Enter a valid public website URL beginning with https:// or http://.' });
   }
+
+  const key = cacheKeyFor(value, strategy);
+  const cached = getCached(key);
+  if (cached) {
+    return res.status(200).json({
+      ...cached.data,
+      cache: { hit: true, ageSeconds: Math.floor((Date.now() - cached.createdAt) / 1000) }
+    });
+  }
+
+  if (inFlight.has(key)) {
+    try {
+      const report = await inFlight.get(key);
+      return res.status(200).json({ ...report, cache: { hit: false, shared: true } });
+    } catch (error) {
+      return res.status(error.status || 502).json({ error: error.publicMessage || 'The audit could not be completed.' });
+    }
+  }
+
+  const auditPromise = (async () => {
+    try {
+      const endpoint = new URL('https://www.googleapis.com/pagespeedonline/v5/runPagespeed');
+      endpoint.searchParams.set('url', value);
+      endpoint.searchParams.set('strategy', strategy);
+      for (const category of CATEGORIES) endpoint.searchParams.append('category', category);
+      if (process.env.PAGESPEED_API_KEY) endpoint.searchParams.set('key', process.env.PAGESPEED_API_KEY);
+
+      const response = await fetch(endpoint, { signal: AbortSignal.timeout(55000) });
+      const payload = await response.json();
+
+      if (!response.ok) {
+        const googleMessage = payload.error?.message || '';
+        const quotaExceeded = response.status === 429 || /quota|daily limit|rate limit/i.test(googleMessage);
+        const error = new Error(quotaExceeded
+          ? 'Google PageSpeed daily quota has been reached. SiteSense is protecting your quota. Try again after the quota resets, or increase the PageSpeed API quota in Google Cloud.'
+          : (googleMessage || 'Google PageSpeed Insights could not analyse this URL.'));
+        error.status = quotaExceeded ? 429 : 502;
+        error.publicMessage = error.message;
+        throw error;
+      }
+
+      const lhr = payload.lighthouseResult;
+      if (!lhr) {
+        const error = new Error('The audit service returned no Lighthouse report.');
+        error.status = 502;
+        error.publicMessage = error.message;
+        throw error;
+      }
+
+      const categoryData = lhr.categories || {};
+      const scores = {
+        performance: Math.round((categoryData.performance?.score ?? 0) * 100),
+        seo: Math.round((categoryData.seo?.score ?? 0) * 100),
+        accessibility: Math.round((categoryData.accessibility?.score ?? 0) * 100),
+        'best-practices': Math.round((categoryData['best-practices']?.score ?? 0) * 100),
+      };
+      const issues = heuristicIssues(lhr);
+      const ai = await addGeminiRecommendations(value, issues);
+      const metrics = ['first-contentful-paint', 'largest-contentful-paint', 'total-blocking-time', 'cumulative-layout-shift', 'speed-index']
+        .map(id => {
+          const audit = lhr.audits?.[id];
+          return audit ? {
+            label: audit.title,
+            value: audit.displayValue || '—',
+            status: audit.score >= 0.9 ? 'good' : audit.score >= 0.5 ? 'mid' : 'poor'
+          } : null;
+        })
+        .filter(Boolean);
+      const report = {
+        url: value,
+        title: lhr.requestedUrl || value,
+        scores,
+        issues,
+        metrics,
+        recommendations: ai || issues.slice(0, 5).map(issue => issue.fix),
+        source: 'pagespeed-insights',
+        strategy,
+        fetchedAt: new Date().toISOString(),
+        aiEnhanced: Boolean(ai),
+        lighthouseVersion: lhr.lighthouseVersion
+      };
+
+      setCached(key, report);
+      return report;
+    } catch (error) {
+      if (error.status) throw error;
+      const timeout = error.name === 'TimeoutError';
+      const wrapped = new Error(timeout
+        ? 'The audit timed out. Try again in a moment.'
+        : 'Unable to reach the audit service. Please check the URL and try again.');
+      wrapped.status = timeout ? 504 : 502;
+      wrapped.publicMessage = wrapped.message;
+      throw wrapped;
+    }
   })();
-  inFlight.set(cacheKey, auditPromise);
+
+  inFlight.set(key, auditPromise);
   try {
     const report = await auditPromise;
     return res.status(200).json({ ...report, cache: { hit: false } });
   } catch (error) {
-    return res.status(error.status || 502).json({ error: error.publicMessage || 'The audit could not be completed.' });
+    return res.status(error.status || 502).json({
+      error: error.publicMessage || 'The audit could not be completed.',
+      code: error.status === 429 ? 'PAGESPEED_QUOTA_EXCEEDED' : 'AUDIT_FAILED'
+    });
   } finally {
-    inFlight.delete(cacheKey);
+    inFlight.delete(key);
   }
 }
