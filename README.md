@@ -29,3 +29,7 @@ Copy `.env.example` to `.env` and add `GEMINI_API_KEY` for AI-written recommenda
 ## Deploy
 
 Import this repository into Vercel. Framework preset: Vite. Build command: `npm run build`; output directory: `dist`.
+
+## License
+
+Released under the [MIT License](LICENSE).
